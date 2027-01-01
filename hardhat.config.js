@@ -12,7 +12,7 @@ export default defineConfig({
   networks: {
     localhost: {
       type: "http",
-      url: "http://127.0.0.1:4190",
+      url: "http://127.0.0.1:8545",
     },
     // Only read when a command names this network, so local work needs no keys.
     sepolia: {

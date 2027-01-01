@@ -137,16 +137,13 @@ numbers are invented: real Aadhaar numbers never start with 0.
    with a private key, and paste the key of the account you need from the table above.
 2. Log in to the app and press **Connect to MetaMask**.
 3. On your first transaction the app asks MetaMask to add the local network. To add it yourself, use RPC URL
-   `http://localhost:4192/rpc`, chain ID `31337` and currency `ETH`.
+   `http://127.0.0.1:8545`, chain ID `31337` and currency `ETH`.
 
 > **Never use these accounts with real money.** Hardhat publishes the same keys to everyone, and anything sent
 > to them on a real network is stolen within seconds.
 
 If MetaMask reports a wrong nonce after you restart the chain, clear the account's activity data in MetaMask's
 advanced settings.
-
-The RPC address goes through the web server because the chain runs on port 4190, which browsers refuse to open.
-MetaMask can therefore reach the chain only while the web app is running.
 
 ## Environment variables
 
