@@ -1,155 +1,221 @@
 // SPDX-License-Identifier: MIT
-pragma solidity >=0.4.22 <0.9.0;
+pragma solidity ^0.8.28;
 
-contract Election {
-    address public admin;
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 
-    enum PHASE {
-        registration,
-        voting,
-        done,
-        reset
+/// @title Exit poll election
+/// @notice Runs one election at a time through four phases in a fixed order:
+/// Registration -> Voting -> Result -> Reset -> Registration of the next election.
+/// @dev Everything stored on a public chain can be read by anyone, `private` variables included.
+/// In particular the party a wallet votes for is visible in its transaction.
+contract Election is EIP712 {
+    enum Phase {
+        Registration,
+        Voting,
+        Result,
+        Reset
     }
 
-    PHASE public ElectionPhase;
-
-    struct Candidate {
-        string candidate_id;
-        string partyName;
-        string partyImage;
-        uint256 partyVotes;
+    struct Party {
+        string name;
+        string logo;
     }
-
-    mapping(string => Candidate) public candidates;
-    string[] public candidate_ids_list;
-    Candidate[] candidatesList;
-    Candidate[] resultCandidatesList;
 
     struct Voter {
-        string voter_id;
-        string votedCandidate_id;
-        bool is_registerd;
-        bool hasVoted;
+        bool registered;
+        bool voted;
     }
 
-    mapping(string => Voter) public voters;
-    string[] public voter_ids_list;
-    Voter[] votersList;
+    bytes32 private constant REGISTRATION_TYPEHASH =
+        keccak256("Registration(uint256 electionId,address voter,bytes32 cardKey)");
 
-    uint256 public candidatesCount;
+    uint256 public constant MIN_PARTIES = 2;
+    uint256 public constant MAX_PARTIES = 50;
+
+    /// @notice Adds parties, moves the phase and resets the election.
+    address public immutable admin;
+
+    /// @notice Key held by the server. Its signature proves that a voter card was checked.
+    address public registrar;
+
+    Phase public phase;
+
+    /// @notice Number of the current election. Starting a new one leaves old records behind unused.
+    uint256 public electionId = 1;
     uint256 public votersCount;
+    uint256 public votesCount;
 
-    constructor() {
+    mapping(uint256 electionId => Party[]) private _parties;
+    mapping(uint256 electionId => mapping(uint256 partyId => uint256)) private _votes;
+    mapping(uint256 electionId => mapping(bytes32 nameHash => bool)) private _nameTaken;
+    mapping(uint256 electionId => mapping(address wallet => Voter)) private _voters;
+    mapping(uint256 electionId => mapping(bytes32 cardKey => bool)) private _cardUsed;
+
+    event RegistrarChanged(address indexed registrar);
+    event PhaseChanged(uint256 indexed electionId, Phase phase);
+    event PartyAdded(uint256 indexed electionId, uint256 partyId, string name);
+    event VoterRegistered(uint256 indexed electionId, address indexed voter);
+    event VoteCast(uint256 indexed electionId, address indexed voter);
+
+    error NotAdmin();
+    error WrongPhase();
+    error InvalidAddress();
+    error InvalidParty();
+    error PartyAlreadyAdded();
+    error NotEnoughParties();
+    error TooManyParties();
+    error InvalidAuthorisation();
+    error CardAlreadyUsed();
+    error AlreadyRegistered();
+    error NotRegistered();
+    error AlreadyVoted();
+
+    modifier onlyAdmin() {
+        if (msg.sender != admin) revert NotAdmin();
+        _;
+    }
+
+    modifier onlyDuring(Phase required) {
+        if (phase != required) revert WrongPhase();
+        _;
+    }
+
+    constructor(address initialRegistrar) EIP712("ExitPollSystem", "1") {
         admin = msg.sender;
-        ElectionPhase = PHASE.registration;
+        _setRegistrar(initialRegistrar);
     }
 
-    function changeState(PHASE x) public {
-        ElectionPhase = x;
+    // --- Admin ---
+
+    /// @notice Replaces the registrar, for example after its key has leaked.
+    function setRegistrar(address newRegistrar) external onlyAdmin {
+        _setRegistrar(newRegistrar);
     }
 
-    function addCandidate(
-        string memory _id,
-        string memory _party,
-        string memory _image
-    ) public {
-        require(
-            ElectionPhase == PHASE.registration,
-            "Registration phase is over"
-        );
-        candidates[_id] = Candidate(_id, _party, _image, 0);
-        candidate_ids_list.push(_id);
-        candidatesList.push(candidates[_id]);
-        candidatesCount++;
+    /// @notice Moves to the next phase. Phases cannot be skipped or reopened.
+    /// @param expected The phase the admin is looking at, so a repeated click cannot skip one.
+    function advancePhase(Phase expected) external onlyAdmin onlyDuring(expected) {
+        // The Reset phase ends through resetElection.
+        if (expected == Phase.Reset) revert WrongPhase();
+        if (expected == Phase.Registration && _parties[electionId].length < MIN_PARTIES) {
+            revert NotEnoughParties();
+        }
+        _setPhase(Phase(uint8(expected) + 1));
     }
 
-    function voterRegisteration(string memory _voter_id) public {
-        require(
-            ElectionPhase == PHASE.registration,
-            "Registration phase is over"
+    function addParty(
+        string calldata name,
+        string calldata logo
+    ) external onlyAdmin onlyDuring(Phase.Registration) {
+        if (bytes(name).length == 0) revert InvalidParty();
+        if (_parties[electionId].length == MAX_PARTIES) revert TooManyParties();
+
+        bytes32 nameHash = keccak256(bytes(name));
+        if (_nameTaken[electionId][nameHash]) revert PartyAlreadyAdded();
+        _nameTaken[electionId][nameHash] = true;
+
+        emit PartyAdded(electionId, _parties[electionId].length, name);
+        _parties[electionId].push(Party(name, logo));
+    }
+
+    /// @notice Starts a new, empty election in the Registration phase.
+    function resetElection() external onlyAdmin onlyDuring(Phase.Reset) {
+        electionId++;
+        votersCount = 0;
+        votesCount = 0;
+        _setPhase(Phase.Registration);
+    }
+
+    // --- Voters ---
+
+    /// @notice Registers the calling wallet.
+    /// @param cardKey Keyed hash of the voter card, so that one card registers one wallet.
+    /// @param signature Registrar's approval of this wallet and card for this election.
+    function registerVoter(
+        bytes32 cardKey,
+        bytes calldata signature
+    ) external onlyDuring(Phase.Registration) {
+        Voter storage voter = _voters[electionId][msg.sender];
+        if (voter.registered) revert AlreadyRegistered();
+        if (_cardUsed[electionId][cardKey]) revert CardAlreadyUsed();
+
+        bytes32 digest = _hashTypedDataV4(
+            keccak256(abi.encode(REGISTRATION_TYPEHASH, electionId, msg.sender, cardKey))
         );
-        require(
-            voters[_voter_id].is_registerd == false,
-            "You Already Registered"
-        );
-        voters[_voter_id] = Voter(_voter_id, "", true, false);
-        voter_ids_list.push(_voter_id);
+        (address signer, ECDSA.RecoverError err, ) = ECDSA.tryRecover(digest, signature);
+        if (err != ECDSA.RecoverError.NoError || signer != registrar) {
+            revert InvalidAuthorisation();
+        }
+
+        voter.registered = true;
+        _cardUsed[electionId][cardKey] = true;
         votersCount++;
+        emit VoterRegistered(electionId, msg.sender);
     }
 
-    function vote(string memory _id, string memory _votedCandidate_id) public {
-        require(
-            ElectionPhase == PHASE.voting,
-            "Currently Election is not started or Election is over"
-        );
-        require(voters[_id].is_registerd == true, "Register first");
-        require(voters[_id].hasVoted == false, "You have already voted");
-        voters[_id].hasVoted = true;
-        votersList.push(voters[_id]);
-        voters[_id].votedCandidate_id = _votedCandidate_id;
-        candidates[_votedCandidate_id].partyVotes++;
+    /// @notice Casts the calling wallet's only vote.
+    function vote(uint256 partyId) external onlyDuring(Phase.Voting) {
+        Voter storage voter = _voters[electionId][msg.sender];
+        if (!voter.registered) revert NotRegistered();
+        if (voter.voted) revert AlreadyVoted();
+        if (partyId >= _parties[electionId].length) revert InvalidParty();
+
+        voter.voted = true;
+        _votes[electionId][partyId]++;
+        votesCount++;
+        emit VoteCast(electionId, msg.sender);
     }
 
-    function getWinner() public view returns (string memory) {
-        require(ElectionPhase == PHASE.done, "Voting is not completed yet");
-        uint256 maxVotes = candidates[candidate_ids_list[0]].partyVotes;
-        string memory winner_id = candidates[candidate_ids_list[0]]
-            .candidate_id;
-        for (uint256 i = 1; i < candidate_ids_list.length; i++) {
-            if (maxVotes < candidates[candidate_ids_list[i]].partyVotes) {
-                maxVotes = candidates[candidate_ids_list[i]].partyVotes;
-                winner_id = candidates[candidate_ids_list[i]].candidate_id;
+    // --- Reading ---
+
+    function getParties() external view returns (Party[] memory) {
+        return _parties[electionId];
+    }
+
+    function getVoter(address wallet) external view returns (Voter memory) {
+        return _voters[electionId][wallet];
+    }
+
+    /// @notice Votes per party, in the order of getParties.
+    function getResults() public view onlyDuring(Phase.Result) returns (uint256[] memory votes) {
+        votes = new uint256[](_parties[electionId].length);
+        for (uint256 i = 0; i < votes.length; i++) {
+            votes[i] = _votes[electionId][i];
+        }
+    }
+
+    /// @notice Parties with the most votes: one for a win, several for a tie, none without votes.
+    function getWinners() external view returns (uint256[] memory winners) {
+        uint256[] memory votes = getResults();
+        uint256 highest = 1;
+        uint256 count;
+        for (uint256 i = 0; i < votes.length; i++) {
+            if (votes[i] > highest) {
+                highest = votes[i];
+                count = 1;
+            } else if (votes[i] == highest) {
+                count++;
             }
         }
-        return winner_id;
-    }
 
-    function addCandidateToResultList() public {
-        require(ElectionPhase == PHASE.done, "Result Phase Is Not Started");
-        for (uint256 i = 0; i < candidate_ids_list.length; i++) {
-            resultCandidatesList.push(candidates[candidate_ids_list[i]]);
+        winners = new uint256[](count);
+        uint256 next;
+        for (uint256 i = 0; i < votes.length; i++) {
+            if (votes[i] == highest) winners[next++] = i;
         }
     }
 
-    function getUpdatedCandidateList()
-        public
-        view
-        returns (Candidate[] memory)
-    {
-        require(ElectionPhase == PHASE.done, "Result Phase Is Not Started");
-        return resultCandidatesList;
+    // --- Internal ---
+
+    function _setRegistrar(address newRegistrar) private {
+        if (newRegistrar == address(0)) revert InvalidAddress();
+        registrar = newRegistrar;
+        emit RegistrarChanged(newRegistrar);
     }
 
-    function allCandidates() public view returns (Candidate[] memory) {
-        return candidatesList;
-    }
-
-    function getCandidateIdList() public view returns (string[] memory) {
-        return candidate_ids_list;
-    }
-
-    function getVoterIdList() public view returns (string[] memory) {
-        return voter_ids_list;
-    }
-
-    function allVoters() public view returns (Voter[] memory) {
-        return votersList;
-    }
-
-    function resetElection() public {
-        require(ElectionPhase == PHASE.reset, "Election is not Over yet");
-
-        votersCount = 0;
-        candidatesCount = 0;
-        delete candidate_ids_list;
-        delete candidatesList;
-        delete resultCandidatesList;
-
-        for (uint256 i = 0; i < voter_ids_list.length; i++) {
-            voters[voter_ids_list[i]].is_registerd = false;
-        }
-
-        delete voter_ids_list;
-        delete votersList;
+    function _setPhase(Phase next) private {
+        phase = next;
+        emit PhaseChanged(electionId, next);
     }
 }
