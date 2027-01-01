@@ -9,7 +9,10 @@ const NEXT_STEP = {
     button: "Start voting",
     effect: "Closes registration and the party list. At least two parties are needed.",
   },
-  voting: { button: "Close voting and publish result", effect: "No more votes are accepted." },
+  voting: {
+    button: "Close voting and publish result",
+    effect: "Stops voting and shows the counts to everyone.",
+  },
   result: { button: "Move to reset", effect: "Hides the result and prepares a new election." },
   reset: {
     button: "Reset and start a new election",
