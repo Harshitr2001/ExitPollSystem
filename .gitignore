@@ -1,25 +1,21 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+node_modules/
+dist/
+coverage/
 
-# dependencies
-/.pnp
-.pnp.js
+# Hardhat build output
+artifacts/
+cache/
+types/
 
-# testing
-/coverage
+# Written by `npm run deploy`
+backend/contract.json
 
-# production
-/build
+# Uploaded party logos
+backend/uploads/
 
-# misc
-.DS_Store
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-node_modules
 .env
+.env.*
+!.env.example
+
+.DS_Store
+*.log
